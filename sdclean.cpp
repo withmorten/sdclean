@@ -8,6 +8,11 @@
 //   - zeroes the 2B AD marker right before the "PE" signature
 //   - zeroes the header slack after the section table (SafeDisc "BoG_" signature,
 //     unSafedisc credit string); a bound import table there is kept
+//   - removes SafeDisc's text after the resources ("property of their respective
+//     owners", UTF-16, cut short in older versions): .rsrc's VirtualSize goes back to
+//     the resource directory's size, which SafeDisc left alone
+//   - removes "GetSysteminfo" (13 bytes, no NUL) from the end of the imports' section
+//     and takes the 13 bytes off its VirtualSize
 //   - zeroes section padding (raw data past VirtualSize)
 //   - resets import descriptor timestamps of 0xAD2B0000 to 0
 //   - restores "KeRNeL32.dll" (any case) to "KERNEL32.dll"
@@ -104,6 +109,18 @@ struct PE
         return true;
     }
 
+    // end of the image as the linker computes SizeOfImage
+    uint32_t imageEnd(const Buf& b) const
+    {
+        uint32_t align = rd32(b, optHdr + 32), end = 0;
+        if (!align) return 0;
+        for (const Section& s : secs) {
+            uint32_t e = s.va + ((s.vsize ? s.vsize : s.rawSize) + align - 1) / align * align;
+            if (e > end) end = e;
+        }
+        return end;
+    }
+
     uint32_t dirRva(const Buf& b, uint32_t i) const { return i < numDirs ? rd32(b, dirs + i * 8) : 0; }
     uint32_t dirSize(const Buf& b, uint32_t i) const { return i < numDirs ? rd32(b, dirs + i * 8 + 4) : 0; }
 
@@ -155,14 +172,43 @@ int main(int argc, char** argv)
         if (n) printf("zeroed %d bytes of header slack\n", n);
     }
 
-    // 3. section padding (raw data past VirtualSize)
+    // 3. SafeDisc's additions at the end of .rsrc and of the imports' section, both counted
+    //    in VirtualSize; the linker sets .rsrc's VirtualSize to the resource directory's size
+    {
+        uint32_t oldEnd = pe.imageEnd(b);
+        uint32_t rRva = pe.dirRva(b, 2), rSize = pe.dirSize(b, 2), iRva = pe.dirRva(b, 1);
+        for (Section& s : pe.secs) {
+            uint32_t end = s.vsize < s.rawSize ? s.vsize : s.rawSize;
+            if (rRva && s.va == rRva && rSize && s.vsize > rSize) {
+                int n = zeroRange(b, (size_t)s.rawPtr + rSize, (size_t)s.rawPtr + end);
+                printf("zeroed %d bytes of SafeDisc text after the resources, %.8s VirtualSize %X -> %X\n",
+                       n, (const char*)&b[s.hdrOff], s.vsize, rSize);
+                s.vsize = rSize;
+                wr32(b, s.hdrOff + 8, s.vsize);
+            } else if (iRva >= s.va && iRva < s.va + end && end >= 13 && end == s.vsize
+                       && memcmp(&b[s.rawPtr + end - 13], "GetSysteminfo", 13) == 0) {
+                zeroRange(b, (size_t)s.rawPtr + end - 13, (size_t)s.rawPtr + end);
+                printf("zeroed \"GetSysteminfo\" at the end of %.8s, VirtualSize %X -> %X\n",
+                       (const char*)&b[s.hdrOff], s.vsize, s.vsize - 13);
+                s.vsize -= 13;
+                wr32(b, s.hdrOff + 8, s.vsize);
+            }
+        }
+        uint32_t newEnd = pe.imageEnd(b);
+        if (newEnd != oldEnd && rd32(b, pe.optHdr + 56) == oldEnd) {
+            printf("SizeOfImage %X -> %X\n", oldEnd, newEnd);
+            wr32(b, pe.optHdr + 56, newEnd);
+        }
+    }
+
+    // 4. section padding (raw data past VirtualSize)
     for (const Section& s : pe.secs) {
         if (!s.vsize || s.vsize >= s.rawSize) continue;
         int n = zeroRange(b, (size_t)s.rawPtr + s.vsize, (size_t)s.rawPtr + s.rawSize);
         if (n) printf("zeroed %d padding bytes at end of %.8s\n", n, (const char*)&b[s.hdrOff]);
     }
 
-    // 4. import descriptors
+    // 5. import descriptors
     if (size_t imp = pe.toOff(pe.dirRva(b, 1))) {
         int nTs = 0;
         for (size_t d = imp; d + 20 <= b.size(); d += 20) {
@@ -178,7 +224,7 @@ int main(int argc, char** argv)
         if (nTs) printf("reset %d import timestamps (0xAD2B0000 -> 0)\n", nTs);
     }
 
-    // 5. optional reference: PE timestamp + section names
+    // 6. optional reference: PE timestamp + section names
     if (argc > 3) {
         Buf r;
         PE rp;

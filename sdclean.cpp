@@ -13,6 +13,8 @@
 //     the resource directory's size, which SafeDisc left alone
 //   - removes "GetSysteminfo" (13 bytes, no NUL) from the end of the imports' section
 //     and takes the 13 bytes off its VirtualSize
+//   - removes the string length function (24 bytes) from the end of the code section
+//     and takes the 24 bytes off its VirtualSize
 //   - zeroes section padding (raw data past VirtualSize)
 //   - resets import descriptor timestamps of 0xAD2B0000 to 0
 //   - restores "KeRNeL32.dll" (any case) to "KERNEL32.dll"
@@ -76,6 +78,12 @@ static bool ieq(const uint8_t* p, const char* s)
         if (tolower(*p) != tolower((unsigned char)*s)) return false;
     return *p == 0;
 }
+
+// mov ecx, [esp+4] / ... / sub eax, ecx / dec eax / ret: SafeDisc puts it behind the linked code
+static const uint8_t sdStrlen[24] = {
+    0x8B, 0x4C, 0x24, 0x04, 0x8A, 0x11, 0x8D, 0x41, 0x01, 0x84, 0xD2, 0x74,
+    0x07, 0x8A, 0x10, 0x40, 0x84, 0xD2, 0x75, 0xF9, 0x2B, 0xC1, 0x48, 0xC3
+};
 
 struct Section { size_t hdrOff; uint32_t vsize, va, rawSize, rawPtr; };
 
@@ -172,8 +180,9 @@ int main(int argc, char** argv)
         if (n) printf("zeroed %d bytes of header slack\n", n);
     }
 
-    // 3. SafeDisc's additions at the end of .rsrc and of the imports' section, both counted
-    //    in VirtualSize; the linker sets .rsrc's VirtualSize to the resource directory's size
+    // 3. SafeDisc's additions at the end of .rsrc, of the imports' section and of the code
+    //    section, all counted in VirtualSize; the linker sets .rsrc's VirtualSize to the
+    //    resource directory's size
     {
         uint32_t oldEnd = pe.imageEnd(b);
         uint32_t rRva = pe.dirRva(b, 2), rSize = pe.dirSize(b, 2), iRva = pe.dirRva(b, 1);
@@ -191,6 +200,13 @@ int main(int argc, char** argv)
                 printf("zeroed \"GetSysteminfo\" at the end of %.8s, VirtualSize %X -> %X\n",
                        (const char*)&b[s.hdrOff], s.vsize, s.vsize - 13);
                 s.vsize -= 13;
+                wr32(b, s.hdrOff + 8, s.vsize);
+            } else if ((rd32(b, s.hdrOff + 36) & 0x20) && end >= sizeof(sdStrlen) && end == s.vsize
+                       && memcmp(&b[s.rawPtr + end - sizeof(sdStrlen)], sdStrlen, sizeof(sdStrlen)) == 0) {
+                zeroRange(b, (size_t)s.rawPtr + end - sizeof(sdStrlen), (size_t)s.rawPtr + end);
+                printf("zeroed the string length function at the end of %.8s, VirtualSize %X -> %X\n",
+                       (const char*)&b[s.hdrOff], s.vsize, s.vsize - (uint32_t)sizeof(sdStrlen));
+                s.vsize -= (uint32_t)sizeof(sdStrlen);
                 wr32(b, s.hdrOff + 8, s.vsize);
             }
         }
